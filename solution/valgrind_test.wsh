@@ -1,0 +1,63 @@
+# --- 기본 외부 명령 ---
+echo boot
+/bin/echo boot2
+echo ok | tr a-z A-Z
+echo one | tr a-z A-Z | sed 's/ONE/UNO/' | rev
+
+# --- alias 생성/사용/갱신/삭제 사이클 1 ---
+alias ll = 'ls -l'
+ll | wc -l
+alias e = echo
+e hello
+alias e = 'echo AGAIN'
+e again
+unalias ll
+which e
+which alias
+
+# --- 파이프 에러 경로(존재하지 않는 커맨드) ---
+nosuch | cat
+echo hi | nosuch
+# 위 두 줄은 실행 전 검증에서 실패 → 전체 파이프 미실행(에러 메시지 출력)
+
+# --- 인자 파싱/해제 경로 다양화 ---
+echo ' spaced   args  ok  '
+echo "this will not be recognized as double quotes"   # 더블쿼트는 리터럴로 취급
+# Missing closing quote 처리 경로 (에러 메시지 후 계속 진행)
+echo 'unterminated
+
+# --- PATH 사용/출력 ---
+path
+path /bin
+which echo
+
+# --- cd (부모에는 영향 X; 파이프에서 자식만 변경 확인) ---
+pwd
+cd /tmp
+pwd
+echo X | path | tr a-z A-Z
+echo Y | cd /tmp | tr a-z A-Z
+
+# --- alias 사이클 2: 많이 만들고 지우기 ---
+alias A = 'tr a-z A-Z'
+alias B = 'rev'
+alias C = 'sed s/HI/YO/'
+echo hi | A | B | C
+unalias B
+alias
+unalias A
+unalias C
+alias
+
+# --- history 확인 (원문 저장/인덱스 조회/범위 에러) ---
+history
+history 2
+history 999
+history 1 2
+
+# --- 멀티 파이프(깊게) ---
+seq 1 10 | awk '{s+=\$1} END {print s}' | tr -d '\n' | sed 's/.*/SUM=&/'
+echo hello | tr a-z A-Z | rev | rev | tr A-Z a-z | sed 's/hello/world/'
+
+# --- 마무리 ---
+exit
