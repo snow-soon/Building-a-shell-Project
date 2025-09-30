@@ -1,4 +1,4 @@
-// commit 3
+// debugging test 15,17
 
 #include "wsh.h"
 #include "dynamic_array.h"
@@ -70,6 +70,28 @@ void wsh_warn(const char *msg, ...)
   rc = EXIT_FAILURE;
 }
 
+// ----- PATH 인자에서 양쪽 감싸진 따옴표(' 또는 ")를 제거해 새 문자열을 돌려줌
+static char *normalize_path_arg(const char *arg){
+  if (!arg) return NULL;
+  size_t n = strlen(arg);
+  if (n >= 2) {
+    char c0 = arg[0], c1 = arg[n-1];
+    if ((c0 == '\'' && c1 == '\'') || (c0 == '\"' && c1 == '\"')) {
+      char *t = (char*)malloc(n - 1);
+      if (!t){ perror("malloc"); return NULL; }
+      memcpy(t, arg + 1, n - 2);
+      t[n - 2] = '\0';
+      return t;
+    }
+  }
+  // 감싸진 게 아니면 그대로 복사
+  char *t = (char*)malloc(n + 1);
+  if (!t){ perror("malloc"); return NULL; }
+  memcpy(t, arg, n + 1);
+  return t;
+}
+
+
 /***************************************************
  * PATH search & exec helpers
  ***************************************************/
@@ -111,15 +133,26 @@ static int bi_exit(int argc, char **argv){
 
 static int bi_path(int argc, char **argv){
   if (argc > 2){ wsh_warn(INVALID_PATH_USE); return EXIT_FAILURE; }
+
   if (argc == 1){
     const char *p = getenv("PATH");
     printf("%s\n", p ? p : "");
     return EXIT_SUCCESS;
   }
-  // set PATH exactly to the string provided
-  if (setenv("PATH", argv[1], 1) != 0){ perror("setenv"); return EXIT_FAILURE; }
+
+  // argv[1]에 "" 또는 ''가 들어오면 양쪽 따옴표 제거
+  char *clean = normalize_path_arg(argv[1]);  // 새로 할당됨
+  if (!clean){ perror("malloc"); return EXIT_FAILURE; }
+
+  if (setenv("PATH", clean, 1) != 0){
+    perror("setenv");
+    free(clean);
+    return EXIT_FAILURE;
+  }
+  free(clean);
   return EXIT_SUCCESS;
 }
+
 
 static int bi_cd(int argc, char **argv){
   if (argc > 2){ wsh_warn(INVALID_CD_USE); return EXIT_FAILURE; }
@@ -372,42 +405,46 @@ static int resolve_command(char **argv, char **out_path, int *is_builtin){
  * Pipelines
  ***************************************************/
 static int split_pipeline(const char *line, char ***segs_out, int *cnt_out){
-  // split by '|' up to 128 segments, trim spaces
+  // '|' 기준 최대 128 세그먼트로 분할, 앞뒤 공백 트림
   char *buf = xstrdup(line);
   char **segs = (char**)xmalloc(sizeof(char*) * 129);
-  int cnt=0;
+  int cnt = 0;
 
   char *p = buf;
   while (*p && cnt < 128){
-    // skip leading spaces
-    while (*p==' ') p++;
+    // 선행 공백 전부 건너뛰기
+    while (*p && isspace((unsigned char)*p)) p++;
+
     char *start = p;
-    // find next |
     int in_quote = 0;
+
     while (*p){
-      if (*p=='\'' ) in_quote = !in_quote;
-      if (!in_quote && *p=='|') break;
+      if (*p == '\'') in_quote = !in_quote;
+      if (!in_quote && *p == '|') break;
       p++;
     }
-    if (in_quote){
-      // unmatched quote in full line; parsing of args will report MISSING_CLOSING_QUOTE,
-      // here we just treat as whole segment
-    }
-    // get segment [start, p)
+
+    // 세그먼트 [start, p)에서 후행 공백 제거
     char *end = p;
-    // trim trailing spaces
-    while (end > start && isspace((unsigned char)*(end-1))) end--;
+    while (end > start && isspace((unsigned char)*(end - 1))) end--;
+
     size_t len = (size_t)(end - start);
     char *seg = (char*)xmalloc(len + 1);
-    memcpy(seg, start, len); seg[len]='\0';
+    memcpy(seg, start, len);
+    seg[len] = '\0';
+
     segs[cnt++] = seg;
-    if (*p=='|') p++; // skip |
+
+    if (*p == '|') p++; // '|' 스킵 후 다음 세그먼트
   }
+
   free(buf);
   segs[cnt] = NULL;
-  *segs_out = segs; *cnt_out = cnt;
+  *segs_out = segs;
+  *cnt_out = cnt;
   return 0;
 }
+
 
 static void free_segments(char **segs, int cnt){
   for (int i=0;i<cnt;i++) free(segs[i]);
@@ -454,38 +491,63 @@ static int precheck_pipeline_commands(char **segs, int cnt){
 
 static int exec_pipeline(char **segs, int cnt){
   int pipes[127][2]; // up to 128 segments -> 127 pipes
-  for (int i=0;i<cnt-1;i++){
+  for (int i = 0; i < cnt - 1; i++){
     if (pipe(pipes[i]) < 0){ perror("pipe"); return EXIT_FAILURE; }
   }
-  pid_t *pids = (pid_t*)xmalloc(sizeof(pid_t)*cnt);
 
-  for (int i=0;i<cnt;i++){
+  pid_t *pids = (pid_t*)xmalloc(sizeof(pid_t) * cnt);
+  int final_status = EXIT_SUCCESS;
+
+  for (int i = 0; i < cnt; i++){
     // parse & alias expand
-    char **argv = (char**)xmalloc(sizeof(char*)*(MAX_ARGS+1));
-    int argc=0; parseline_no_subst(segs[i], argv, &argc);
-    expand_alias_first_token(&argv, &argc);
-    // builtin inside pipeline: treat as external via /bin/ (common shells fork subshell for builtins in pipeline)
-    // resolve external path if not builtin, else we'll fake an argv[0] path? Simpler: run builtins in a child that writes to stdout/stderr as side-effect but doesn't modify parent state.
-    char *path=NULL; int is_bi=0;
-    resolve_command(argv, &path, &is_bi); // precheck ensured success
+    char **argv = (char**)xmalloc(sizeof(char*) * (MAX_ARGS + 1));
+    int argc = 0;
+    parseline_no_subst(segs[i], argv, &argc);
 
-    pid_t pid = fork();
-    if (pid < 0){ perror("fork"); return EXIT_FAILURE; }
-    if (pid == 0){
-      // child: wire up fds
-      if (i > 0){ // has input
-        if (dup2(pipes[i-1][0], STDIN_FILENO) < 0){ perror("dup2"); _exit(1); }
-      }
-      if (i < cnt-1){ // has output
-        if (dup2(pipes[i][1], STDOUT_FILENO) < 0){ perror("dup2"); _exit(1); }
-      }
-      // close all pipe fds in child
-      for (int j=0;j<cnt-1;j++){
+    // 방어: 빈 세그먼트가 나오면(이상 케이스) 즉시 정리 후 실패
+    if (argc == 0){
+      for (int k = 0; k < argc; k++) free(argv[k]);
+      free(argv);
+      // 파이프 전부 닫고 pids free
+      for (int j = 0; j < cnt - 1; j++){
         close(pipes[j][0]);
         close(pipes[j][1]);
       }
+      free(pids);
+      return EXIT_FAILURE;
+    }
+
+    expand_alias_first_token(&argv, &argc);
+
+    // resolve (사전점검에서 이미 보장되지만 재확인)
+    char *path = NULL; int is_bi = 0;
+    resolve_command(argv, &path, &is_bi);
+
+    pid_t pid = fork();
+    if (pid < 0){
+      perror("fork");
+      for (int k = 0; k < argc; k++) free(argv[k]);
+      free(argv);
+      if (path) free(path);
+      final_status = EXIT_FAILURE;
+      break;
+    }
+
+    if (pid == 0){
+      // child: 파이프 연결
+      if (i > 0){
+        if (dup2(pipes[i - 1][0], STDIN_FILENO) < 0){ perror("dup2"); _exit(1); }
+      }
+      if (i < cnt - 1){
+        if (dup2(pipes[i][1], STDOUT_FILENO) < 0){ perror("dup2"); _exit(1); }
+      }
+      // 모든 파이프 fd 닫기
+      for (int j = 0; j < cnt - 1; j++){
+        close(pipes[j][0]);
+        close(pipes[j][1]);
+      }
+
       if (is_bi){
-        // run builtin in child context (no state changes propagate)
         int code = run_builtin(argc, argv);
         _exit(code == EXIT_SUCCESS ? 0 : 1);
       } else {
@@ -494,30 +556,36 @@ static int exec_pipeline(char **segs, int cnt){
         _exit(1);
       }
     }
+
     // parent
     pids[i] = pid;
-    for (int k = 0; k < argc; k++) {
-      free(argv[k]);
-    }
+
+    for (int k = 0; k < argc; k++) free(argv[k]);
     free(argv);
     if (path) free(path);
   }
-  // parent closes pipes
-  for (int i=0;i<cnt-1;i++){
+
+  // 부모: 파이프 닫기
+  for (int i = 0; i < cnt - 1; i++){
     close(pipes[i][0]);
     close(pipes[i][1]);
   }
+
   // wait all
-  int final_status = EXIT_SUCCESS;
-  for (int i=0;i<cnt;i++){
-    int status=0;
-    if (waitpid(pids[i], &status, 0) < 0){ perror("waitpid"); final_status = EXIT_FAILURE; }
-    else if (WIFEXITED(status) && WEXITSTATUS(status)!=0) final_status = EXIT_FAILURE;
-    else if (!WIFEXITED(status)) final_status = EXIT_FAILURE;
+  for (int i = 0; i < cnt; i++){
+    int status = 0;
+    if (waitpid(pids[i], &status, 0) < 0){
+      perror("waitpid");
+      final_status = EXIT_FAILURE;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0){
+      final_status = EXIT_FAILURE;
+    }
   }
+
   free(pids);
   return final_status;
 }
+
 
 /***************************************************
  * Command dispatch (one line)
@@ -527,13 +595,13 @@ static int run_line(const char *line_raw){
 
   int ret = EXIT_SUCCESS;
 
-  // 공통으로 쓰는 변수들을 함수 맨 앞에서 선언
+  // 공통 변수
   char **argv = NULL;     // 단일 세그먼트용 argv
   int argc = 0;
   char **segs = NULL;     // 파이프 분할 결과
   int sc = 0;
 
-  // ----- 1) 먼저 실행 -----
+  // 1) 파이프 분할
   if (split_pipeline(line_raw, &segs, &sc) != 0){
     ret = EXIT_FAILURE;
     goto post_exec;
@@ -544,6 +612,7 @@ static int run_line(const char *line_raw){
     goto post_exec;
   }
 
+  // 2) 단일 명령
   if (sc == 1){
     argv = (char**)malloc(sizeof(char*) * (MAX_ARGS + 1));
     if (!argv){ perror("malloc"); ret = EXIT_FAILURE; goto post_exec; }
@@ -555,12 +624,14 @@ static int run_line(const char *line_raw){
     }
 
     expand_alias_first_token(&argv, &argc);
-    int bi = run_builtin(argc, argv);
-    ret = (bi != -1) ? bi : exec_external(argv);
+    {
+      int bi = run_builtin(argc, argv);
+      ret = (bi != -1) ? bi : exec_external(argv);
+    }
     goto post_exec;
   }
 
-  // 파이프라인
+  // 3) 파이프라인
   if (precheck_pipeline_commands(segs, sc) != 0){
     ret = EXIT_FAILURE;
     goto post_exec;
@@ -568,24 +639,40 @@ static int run_line(const char *line_raw){
   ret = exec_pipeline(segs, sc);
 
 post_exec:
-  // ----- 2) 실행 '후' 기록: 원문 그대로, 끝의 '\n'만 제거해서 저장 -----
+  // ----- 2) 실행 '후' 기록: '\n' 제거한 문자열을 임시 버퍼에 만들고
+  // da_put() 호출 후 즉시 free 한다. (da_put이 내부에서 복제하는 구현임을 전제)
   {
     size_t L = strlen(line_raw);
-    if (L && line_raw[L-1] == '\n'){
-      char *cpy = (char*)malloc(L);
-      if (!cpy) { perror("malloc"); }
-      else {
-        memcpy(cpy, line_raw, L-1);
-        cpy[L-1] = '\0';
-        da_put(history_da, cpy);
-        free(cpy);
+    char *tmp = NULL;
+
+    if (L && line_raw[L - 1] == '\n') {
+      // 끝의 '\n'을 뺀 길이만큼 할당 (널 포함)
+      tmp = (char*)malloc(L);
+      if (!tmp) {
+        perror("malloc");
+      } else {
+        memcpy(tmp, line_raw, L - 1);
+        tmp[L - 1] = '\0';
       }
     } else {
-      da_put(history_da, line_raw);
+      // 줄바꿈이 없으면 그대로 복사(임시 버퍼)
+      size_t n = L + 1;
+      tmp = (char*)malloc(n);
+      if (!tmp) {
+        perror("malloc");
+      } else {
+        memcpy(tmp, line_raw, n);
+      }
+    }
+
+    if (tmp) {
+      da_put(history_da, tmp);  // 내부에서 복제하는 구현임 → 호출 직후 tmp는 소멸해도 안전
+      free(tmp);                // 여기서 즉시 해제 → 우리의 추가 사본 누수 방지
     }
   }
 
-  // ----- 3) 공통 정리 -----
+
+  // 5) 공통 정리
   if (argv){
     for (int i = 0; i < argc; i++) free(argv[i]);
     free(argv);
@@ -601,6 +688,7 @@ post_exec:
   fflush(stderr);
   return ret;
 }
+
 
 /***************************************************
  * Modes of Execution

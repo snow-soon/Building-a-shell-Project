@@ -1,0 +1,17 @@
+echo one
+echo two
+history
+history 2
+alias ll = 'ls -1'
+ll | wc -l
+alias e = 
+e hello
+path ""
+which ls
+ls
+echo 'unclosed
+path "/bin"
+which ls
+unalias ll
+cd /
+echo done
